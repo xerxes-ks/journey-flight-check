@@ -11,3 +11,4 @@ dist/
 *.egg-info/
 .coverage
 htmlcov/
+/private-fixtures/
