@@ -139,7 +139,11 @@ def lookup_private_fixture(
     origin: str | None,
     store: Storage | None = None,
 ) -> Optional[dict]:
-    """Load a validated private flight row. Miss/invalid → None. Never AeroAPI."""
+    """Load one validated private flight row.
+
+    A missing object returns None. A malformed, ambiguous, or
+    invalid-timezone document raises PrivateFixtureError. Never AeroAPI.
+    """
     if is_bundled_ident(ident):
         return None
     path = private_fixture_path(ident, date, origin or "")
