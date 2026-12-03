@@ -18,9 +18,9 @@ Synthetic fixtures only: `XX123` / `YY456` / `XX321`. Never send live trip data.
 | `Authorization: Bearer $FLIGHTCHECK_TOKEN` | `/api/check`, `/api/track`, `/api/untrack`, `/api/tracked`, `/api/events`, `/api/simulate`, `GET /api/webhook-sink`, optional `/api/tick` |
 | `Authorization: Bearer $CRON_SECRET` | `/api/tick` (Vercel Cron) |
 | `X-Flightcheck-Signature: sha256=<hex>` | inbound `POST /api/webhook-sink` (HMAC-SHA256 of the **raw** body with `FLIGHTCHECK_WEBHOOK_SECRET`) |
-| `X-Flightcheck-Mode: fixtures` | with a valid token, use bundled AeroAPI fixtures and honour `now` |
+| `X-Flightcheck-Mode: fixtures` | with a valid token, use bundled or private fixtures and honour `now` |
 
-Live mode **ignores** `now`. Fixture mode: `FLIGHTCHECK_MODE=fixtures` on the process, or the header above.
+Live mode **ignores** `now`. Fixture mode: `FLIGHTCHECK_MODE=fixtures` on the process, or the header above. Authorised fixture `/api/check` never calls AeroAPI. Bundled synthetics remain `XX123` / `YY456` / `XX321`. Other ident+date+origin triples may resolve a private store object (see Storage); live `/api/check` and its T−24h date gate are unchanged.
 
 Stateful fixture Track/Tick is stored under the `fixtures/` prefix on the same backing store. Live cron lists `tracks/` only and never polls fixture subscriptions. Fixture requests never create, advance or stop live tracks. `/api/simulate` and stateless `/api/check` are unchanged. The `/test` console’s default fixture flow uses that isolated namespace.
 
@@ -196,6 +196,7 @@ Static operator console (`public/test/index.html`). The page itself has no API a
 | `rate_limited` | 429 | true | AeroAPI 429 |
 | `timeout` | 200 | true | urlopen hang |
 | `upstream_error` | 200 | true | AeroAPI 5xx |
+| `unavailable` | 200 | false | private fixture document is malformed, ambiguous, or has an invalid origin timezone |
 | `error` | 200 | true | unexpected |
 
 ## Storage
@@ -209,3 +210,9 @@ Default: **private Vercel Blob** when `BLOB_READ_WRITE_TOKEN` is set.
 | `redis` + KV/Upstash env | optional Redis |
 
 Layout (live): `tracks/{id}.json`, `events/{id}/{ts}-{seq}.json`, `pending/{id}/{event_id}.json`, `locks/tick.json`, `sink/{ts}-{seq}.json`, `budget/{YYYY-MM-DD}.json`. Fixture traffic is the same paths under `fixtures/`. Track JSON carries a `version` counter; Blob writes use `x-if-match` (and `x-if-none-match: *` on create) so a stale writer is rejected with HTTP 412. MemoryStore uses a mutex around the same version check. An in-process flag does **not** serialize Vercel instances.
+
+Authorised fixture `/api/check` may also read a **private rehearsal object** on the same backing store (not under `fixtures/` or `tracks/`, not in Git, not under `public/`):
+
+`private-fixtures/{NORMALISED_IDENT}/{YYYY-MM-DD}/{ORIGIN}.json`
+
+`NORMALISED_IDENT` is the request ident with spaces removed and uppercased; `YYYY-MM-DD` is the request origin-local ticket date; `ORIGIN` is the request origin IATA. Bundled synthetics (`XX123`, `YY456`, `XX321` and their ICAO twins) never read this prefix. A usable document is `{ "flights": [ … ] }` with **exactly one** row whose `ident` / `ident_iata` / `ident_icao`, `origin.code_iata`, origin-local `scheduled_out` date, `destination.code_iata` (IATA) and `scheduled_in` all match that key. `origin.timezone`, when set, must be a real IANA name; an invalid zone is not read as UTC. A missing object, or a list with no matching row, falls through to the bundled mapping (unknown idents → `flight_not_found`). A present document whose `flights` value is not a list, which matches more than one row, which has an invalid origin timezone, or whose ident or scheduled times are the wrong type or unparseable returns `{ok:false, error:{code:"unavailable"}}` and does not call AeroAPI. This loader does not provision Blob objects; an operator places bytes out of band.

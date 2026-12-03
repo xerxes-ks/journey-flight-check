@@ -1,6 +1,6 @@
 # Testing
 
-Synthetic flights only (`XX123`, `YY456`, `XX321`). No live trip data, no secrets in the repo.
+Synthetic flights only (`XX123`, `YY456`, `XX321`, plus generic private-fixture tests such as `ZZ100`). No live trip data, no secrets, and no private fixture bytes in the repo or under `public/`.
 
 ## pytest
 
@@ -43,7 +43,7 @@ bash scripts/smoke.sh
 
 ## Fixture walk (zero AeroAPI spend)
 
-Send `X-Flightcheck-Mode: fixtures` with a valid token, or set `FLIGHTCHECK_MODE=fixtures`. Pass `now` (ISO; naive values use `origin`’s tz) on `/api/check` and `/api/tick`. Live mode ignores `now`.
+Send `X-Flightcheck-Mode: fixtures` with a valid token, or set `FLIGHTCHECK_MODE=fixtures`. Pass `now` (ISO; naive values use `origin`’s tz) on `/api/check` and `/api/tick`. Live mode ignores `now`. Fixture `/api/check` is structurally unable to call AeroAPI: bundled synthetics use `fixture_fetch`, and a private ident+date+origin hit uses `PrivateFixtureAdapter` (in-memory row, no HTTP). Place private objects on the existing Blob/Memory store at `private-fixtures/{IDENT}/{DATE}/{ORIGIN}.json`; do not commit them.
 
 Walk: track → tick at T−24h / T−3h / takeoff / landing → events → webhook-sink → untrack.
 

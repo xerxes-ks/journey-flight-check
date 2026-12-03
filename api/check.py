@@ -30,6 +30,10 @@ from flightcheck.exceptions import (  # noqa: E402
 from flightcheck.mode import fixture_fetch, is_fixtures, resolve_now  # noqa: E402
 from flightcheck.model import DEFAULT_COST_PER_CALL, UTC  # noqa: E402
 from flightcheck.money import HTTP_BUDGET_CAP  # noqa: E402
+from flightcheck.private_fixtures import (  # noqa: E402
+    PrivateFixtureAdapter,
+    lookup_private_fixture,
+)
 from flightcheck.sanitize import redact  # noqa: E402
 from flightcheck.store import StorageNotConfigured, get_store, namespaced_store  # noqa: E402
 from flightcheck.track import daily_budget, request_namespace, reserve_spend  # noqa: E402
@@ -83,7 +87,19 @@ def handle(method: str, headers: dict, query: dict, body: dict | None):
     now = resolve_now(headers, data, query)
     call_kw = {}
     if is_fixtures(headers):
+        # Authorised fixtures never use AeroAPIAdapter._http. Bundled XX123
+        # stays the bundled mapping; a private ident+date+origin hit uses an
+        # in-memory adapter with no network client.
         call_kw["fetch"] = fixture_fetch(now=now)
+        try:
+            private = lookup_private_fixture(req.ident, req.date, req.origin)
+        except CheckError as exc:
+            payload = {"ok": False, "error": exc.to_dict()}
+            payload["error"]["message"] = redact(exc)
+            return http_status_for(exc.code, default=200, http_status=exc.http_status), payload
+        if private is not None:
+            call_kw["adapter"] = PrivateFixtureAdapter(private)
+            call_kw.pop("fetch", None)
     if now is not None:
         call_kw["now"] = now
     store = None
