@@ -308,6 +308,34 @@ def test_invalid_origin_timezone_is_unavailable(store, monkeypatch):
     assert payload.get("flight", {}).get("destination") != DEST
 
 
+def _assert_unavailable(store, monkeypatch, body):
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("network")),
+    )
+    with pytest.raises(PrivateFixtureError):
+        matching_private_flight(body, ident=IDENT, date=DATE, origin=ORIGIN)
+    store.put_json(private_fixture_path(IDENT, DATE, ORIGIN), body)
+    status, payload = _check(store, body)
+    assert status == 200
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "unavailable"
+    assert payload["error"]["retryable"] is False
+    assert "flight" not in payload
+
+
+def test_invalid_scheduled_out_is_unavailable(store, monkeypatch):
+    _assert_unavailable(store, monkeypatch, _body(scheduled_out="not-a-time"))
+
+
+def test_invalid_scheduled_in_is_unavailable(store, monkeypatch):
+    _assert_unavailable(store, monkeypatch, _body(scheduled_in="not-a-time"))
+
+
+def test_non_string_ident_is_unavailable(store, monkeypatch):
+    _assert_unavailable(store, monkeypatch, _body(ident=12))
+
+
 def test_invalid_private_fixture_does_not_call_aeroapi(store, monkeypatch):
     monkeypatch.setattr(
         "urllib.request.urlopen",

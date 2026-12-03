@@ -52,15 +52,42 @@ class PrivateFixtureError(CheckError):
         super().__init__(message, code="unavailable")
 
 
+def _ident_field(value) -> str:
+    """Normalise a string ident. Absent is empty; a non-string is malformed."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise PrivateFixtureError("private fixture unavailable")
+    return normalize_ident(value)
+
+
+def _scheduled(value):
+    """Parse a scheduled time. Absent is missing; a bad value is malformed."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise PrivateFixtureError("private fixture unavailable")
+    try:
+        parsed = parse_time(value)
+    except (TypeError, ValueError, OverflowError):
+        raise PrivateFixtureError("private fixture unavailable") from None
+    if parsed is None:
+        raise PrivateFixtureError("private fixture unavailable")
+    return parsed
+
+
 def _iata(value) -> str:
     if isinstance(value, dict):
-        return normalize_ident(value.get("code_iata") or value.get("code") or "")
-    return normalize_ident(value)
+        code = value.get("code_iata")
+        if code is None or code == "":
+            code = value.get("code")
+        return _ident_field(code)
+    return _ident_field(value)
 
 
 def _origin_local_date(flight: dict) -> str:
     """Origin-local calendar date. Invalid timezone data is rejected."""
-    t = parse_time((flight or {}).get("scheduled_out"))
+    t = _scheduled((flight or {}).get("scheduled_out"))
     if t is None:
         return ""
     origin = flight.get("origin") if isinstance(flight.get("origin"), dict) else {}
@@ -89,8 +116,9 @@ def matching_private_flight(body, *, ident: str, date: str, origin: str) -> Opti
     """Return the one matching row.
 
     Missing or non-matching documents return None. A present document whose
-    ``flights`` value is not a list, whose origin timezone is invalid, or
-    which has more than one matching row raises PrivateFixtureError.
+    ``flights`` value is not a list, whose origin timezone is invalid, whose
+    ident or scheduled times are the wrong type or unparseable, or which has
+    more than one matching row raises PrivateFixtureError.
     """
     if body is None:
         return None
@@ -107,9 +135,9 @@ def matching_private_flight(body, *, ident: str, date: str, origin: str) -> Opti
         if not isinstance(raw, dict):
             continue
         idents = {
-            normalize_ident(raw.get("ident_iata") or ""),
-            normalize_ident(raw.get("ident") or ""),
-            normalize_ident(raw.get("ident_icao") or ""),
+            _ident_field(raw.get("ident_iata")),
+            _ident_field(raw.get("ident")),
+            _ident_field(raw.get("ident_icao")),
         }
         idents.discard("")
         if want_ident not in idents:
@@ -119,9 +147,9 @@ def matching_private_flight(body, *, ident: str, date: str, origin: str) -> Opti
         dest = _iata(raw.get("destination"))
         if not IATA_RE.fullmatch(dest):
             continue
-        if parse_time(raw.get("scheduled_out")) is None:
+        if _scheduled(raw.get("scheduled_out")) is None:
             continue
-        if parse_time(raw.get("scheduled_in")) is None:
+        if _scheduled(raw.get("scheduled_in")) is None:
             continue
         if _origin_local_date(raw) != want_day:
             continue
