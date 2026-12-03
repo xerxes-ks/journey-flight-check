@@ -10,6 +10,7 @@ from flightcheck.model import parse_time
 from flightcheck.private_fixtures import (
     BUNDLED_IDENTS,
     PrivateFixtureAdapter,
+    PrivateFixtureError,
     lookup_private_fixture,
     matching_private_flight,
     private_fixture_path,
@@ -221,6 +222,90 @@ def test_live_check_ignores_private_fixture(store, monkeypatch):
     assert seen.get("fetch") is None
     assert seen.get("now") is None
     assert (payload.get("flight") or {}).get("destination") != DEST
+
+
+def _check(store_unused, body, **payload):
+    del store_unused
+    from api.check import handle
+
+    return handle(
+        "POST",
+        _auth({"X-Flightcheck-Mode": "fixtures"}),
+        {},
+        {"flight": IDENT, "date": DATE, "origin": ORIGIN, "now": NEAR, **payload},
+    )
+
+
+def test_two_matching_rows_are_unavailable(store, monkeypatch):
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("network")),
+    )
+    first = _body()["flights"][0]
+    second = dict(first)
+    second["destination"] = {"code_iata": "ZZC", "timezone": "UTC"}
+    body = {"flights": [first, second]}
+    with pytest.raises(PrivateFixtureError):
+        matching_private_flight(body, ident=IDENT, date=DATE, origin=ORIGIN)
+    store.put_json(private_fixture_path(IDENT, DATE, ORIGIN), body)
+    status, payload = _check(store, body)
+    assert status == 200
+    assert payload == {
+        "ok": False,
+        "error": {
+            "code": "unavailable",
+            "message": "private fixture unavailable",
+            "retryable": False,
+        },
+    }
+    assert "destination" not in payload
+
+
+def test_one_of_several_rows_still_matches():
+    other = dict(_body()["flights"][0])
+    other["scheduled_out"] = "2027-06-02T09:00:00Z"
+    other["scheduled_in"] = "2027-06-02T12:30:00Z"
+    other["destination"] = {"code_iata": "ZZC", "timezone": "UTC"}
+    row = matching_private_flight(
+        {"flights": [other, _body()["flights"][0]]},
+        ident=IDENT,
+        date=DATE,
+        origin=ORIGIN,
+    )
+    assert row["destination"]["code_iata"] == DEST
+    assert row["scheduled_out"] == STD
+
+
+def test_malformed_flights_is_unavailable(store, monkeypatch):
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("network")),
+    )
+    body = {"flights": 23}
+    with pytest.raises(PrivateFixtureError):
+        matching_private_flight(body, ident=IDENT, date=DATE, origin=ORIGIN)
+    store.put_json(private_fixture_path(IDENT, DATE, ORIGIN), body)
+    status, payload = _check(store, body)
+    assert status == 200
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "unavailable"
+    assert payload["error"]["retryable"] is False
+
+
+def test_invalid_origin_timezone_is_unavailable(store, monkeypatch):
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("network")),
+    )
+    body = _body(origin={"code_iata": ORIGIN, "timezone": "Not/AZone"})
+    with pytest.raises(PrivateFixtureError):
+        matching_private_flight(body, ident=IDENT, date=DATE, origin=ORIGIN)
+    store.put_json(private_fixture_path(IDENT, DATE, ORIGIN), body)
+    status, payload = _check(store, body)
+    assert status == 200
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "unavailable"
+    assert payload.get("flight", {}).get("destination") != DEST
 
 
 def test_invalid_private_fixture_does_not_call_aeroapi(store, monkeypatch):

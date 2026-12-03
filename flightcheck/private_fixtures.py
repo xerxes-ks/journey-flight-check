@@ -14,6 +14,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from .adapters.aeroapi import AeroAPIAdapter
+from .exceptions import CheckError
 from .model import UTC, Flight, normalize_ident, parse_time
 from .store import Storage, StorageNotConfigured, get_store
 
@@ -44,6 +45,13 @@ def is_bundled_ident(ident: str) -> bool:
     return normalize_ident(ident) in BUNDLED_IDENTS
 
 
+class PrivateFixtureError(CheckError):
+    """Present private-fixture bytes that must not be served."""
+
+    def __init__(self, message: str = "private fixture unavailable"):
+        super().__init__(message, code="unavailable")
+
+
 def _iata(value) -> str:
     if isinstance(value, dict):
         return normalize_ident(value.get("code_iata") or value.get("code") or "")
@@ -51,22 +59,42 @@ def _iata(value) -> str:
 
 
 def _origin_local_date(flight: dict) -> str:
+    """Origin-local calendar date. Invalid timezone data is rejected."""
     t = parse_time((flight or {}).get("scheduled_out"))
     if t is None:
         return ""
-    tzname = ((flight.get("origin") or {}) if isinstance(flight.get("origin"), dict) else {}).get("timezone")
-    if tzname:
-        try:
-            return t.astimezone(ZoneInfo(str(tzname))).date().isoformat()
-        except Exception:
-            pass
-    return t.astimezone(UTC).date().isoformat()
+    origin = flight.get("origin") if isinstance(flight.get("origin"), dict) else {}
+    tzname = origin.get("timezone")
+    if tzname is None or tzname == "":
+        return t.astimezone(UTC).date().isoformat()
+    if not isinstance(tzname, str):
+        raise PrivateFixtureError("private fixture unavailable")
+    try:
+        tz = ZoneInfo(tzname)
+    except Exception:
+        raise PrivateFixtureError("private fixture unavailable") from None
+    return t.astimezone(tz).date().isoformat()
+
+
+def _flight_list(body) -> list:
+    if not isinstance(body, dict) or "flights" not in body:
+        raise PrivateFixtureError("private fixture unavailable")
+    flights = body.get("flights")
+    if not isinstance(flights, list):
+        raise PrivateFixtureError("private fixture unavailable")
+    return flights
 
 
 def matching_private_flight(body, *, ident: str, date: str, origin: str) -> Optional[dict]:
-    """Return the matching flights[] row, or None if the document is unusable."""
-    if not isinstance(body, dict):
+    """Return the one matching row.
+
+    Missing or non-matching documents return None. A present document whose
+    ``flights`` value is not a list, whose origin timezone is invalid, or
+    which has more than one matching row raises PrivateFixtureError.
+    """
+    if body is None:
         return None
+    flights = _flight_list(body)
     want_ident = normalize_ident(ident)
     want_day = str(date or "").strip()[:10]
     want_origin = normalize_ident(origin)
@@ -74,7 +102,8 @@ def matching_private_flight(body, *, ident: str, date: str, origin: str) -> Opti
         return None
     if want_ident in BUNDLED_IDENTS:
         return None
-    for raw in body.get("flights") or []:
+    matched = []
+    for raw in flights:
         if not isinstance(raw, dict):
             continue
         idents = {
@@ -96,7 +125,11 @@ def matching_private_flight(body, *, ident: str, date: str, origin: str) -> Opti
             continue
         if _origin_local_date(raw) != want_day:
             continue
-        return raw
+        matched.append(raw)
+    if len(matched) > 1:
+        raise PrivateFixtureError("private fixture unavailable")
+    if len(matched) == 1:
+        return matched[0]
     return None
 
 

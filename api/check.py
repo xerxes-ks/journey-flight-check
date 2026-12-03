@@ -91,7 +91,12 @@ def handle(method: str, headers: dict, query: dict, body: dict | None):
         # stays the bundled mapping; a private ident+date+origin hit uses an
         # in-memory adapter with no network client.
         call_kw["fetch"] = fixture_fetch(now=now)
-        private = lookup_private_fixture(req.ident, req.date, req.origin)
+        try:
+            private = lookup_private_fixture(req.ident, req.date, req.origin)
+        except CheckError as exc:
+            payload = {"ok": False, "error": exc.to_dict()}
+            payload["error"]["message"] = redact(exc)
+            return http_status_for(exc.code, default=200, http_status=exc.http_status), payload
         if private is not None:
             call_kw["adapter"] = PrivateFixtureAdapter(private)
             call_kw.pop("fetch", None)
