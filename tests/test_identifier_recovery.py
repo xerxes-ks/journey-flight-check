@@ -155,3 +155,88 @@ def test_recovery_resets_misses_and_subscribers_share_fallback():
         tick(store=store, now=due, fetch=fetch, deliver=ack)
     assert load_track(store, tid)["fail_count"] == 2
     assert "check_failed" not in [e["event"] for e in list_event_log(store, tid)]
+
+
+@pytest.mark.parametrize("field,alias", [("codeshares", "JAL913"), ("codeshares_iata", "JL913")])
+def test_codeshare_matches_ticket_without_losing_operating_carrier(field, alias):
+    store, calls = MemoryStore(), []
+    partner = response("XXA42", ident_iata="XX42", **{field: ["YY99", alias]})
+    tid = subscribe(store, provider(calls, {"/flights/JAL913": partner}))
+    assert calls == ["/flights/JAL913"]
+    event = list_event_log(store, tid)[0]
+    flight = event["snapshot"]["flight"]
+    assert event["flight"] == flight["ident"] == flight["ident_iata"] == "JL913"
+    assert flight["ident_icao"] == "XXA42" and flight["live"]
+
+
+@pytest.mark.parametrize("partner", [
+    response("XXA42", codeshares=["JAL9130"], codeshares_iata=None),
+    response("XXA42", codeshares_iata="JL913"),
+    response("XXA42", origin="NRT", codeshares=["JAL913"]),
+    response("XXA42", scheduled_out="2027-03-16T06:00:00Z", codeshares_iata=["JL913"]),
+])
+def test_codeshare_still_requires_exact_alias_origin_and_date(partner):
+    result = check_flight(REQUEST, now=NOW, fetch=provider([], {
+        "/flights/JAL913": partner, "/flights/JL913": partner,
+    }))
+    assert not result.ok and not result.flight.live
+
+
+def airborne_track(store):
+    delayed = response(actual_off="2027-03-15T07:00:00Z", estimated_in="2027-03-15T10:00:00Z",
+                       gate_origin="A1")
+    tid = start_track(
+        {**REQUEST, "webhook_url": "https://example.test/airborne"},
+        now=parse_time("2027-03-15T07:05:00Z"), store=store, deliver=ack,
+        fetch=provider([], {"/flights/JAL913": delayed}),
+    )["tracking_id"]
+    snapshot = load_track(store, tid)["last_snapshot"]
+    assert snapshot["phase"] == "airborne" and snapshot["flight"]["gate_origin"] == "A1"
+    assert "delay_likely" in [e["event"] for e in list_event_log(store, tid)]
+    return tid
+
+
+def test_expiring_delayed_airborne_snapshot_only_emits_tracking_ended():
+    store, calls = MemoryStore(), []
+    tid = airborne_track(store)
+    before = len(list_event_log(store, tid))
+    tick(store=store, now=parse_time("2027-03-17T00:00:00+09:00"), fetch=provider(calls, {}), deliver=ack)
+    events = list(reversed(list_event_log(store, tid)))[before:]
+    assert [event["event"] for event in events] == ["tracking_ended"]
+    assert events[0]["snapshot"]["status"] == "unknown" and not calls
+
+
+def test_airborne_protection_survives_missing_updates_until_day_bound():
+    store, calls = MemoryStore(), []
+    tid = airborne_track(store)
+    for when in ("2027-03-15T21:00:00Z", "2027-03-15T23:00:00Z"):
+        tick(store=store, now=parse_time(when), fetch=provider(calls, {}), deliver=ack)
+        assert not load_track(store, tid)["ended"]
+    assert len(calls) == 4
+    tick(store=store, now=parse_time("2027-03-17T00:00:00+09:00"), fetch=provider(calls, {}), deliver=ack)
+    assert load_track(store, tid)["ended"] and len(calls) == 4
+
+
+def test_blocked_fallback_counts_as_one_miss_but_skipped_checks_do_not():
+    store, calls = MemoryStore(), []
+    fetch = provider(calls, {})
+    tid = subscribe(store, fetch, budget_usd=0.005)
+    assert load_track(store, tid)["fail_count"] == 1
+    for hour, cap, expected in [(1, 0.005, 1), (2, 0.010, 2), (3, 0.015, 3), (4, 0.020, 4)]:
+        tick(store=store, now=NOW + dt.timedelta(hours=hour), fetch=fetch, deliver=ack, budget=cap)
+        rec = load_track(store, tid)
+        assert rec["fail_count"] == expected
+        assert rec["last_snapshot"]["error"]["code"] == "budget_exceeded"
+        assert calls == ["/flights/JAL913"] * expected
+    assert [e["event"] for e in list_event_log(store, tid)].count("check_failed") == 1
+
+
+def test_previous_flight_spend_cannot_turn_an_unattempted_lookup_into_a_miss():
+    store, calls = MemoryStore(), []
+    fetch = provider(calls, {})
+    ids = [subscribe(store, fetch, flight=f) for f in ("XX100", "XX200")]
+    calls.clear()
+    # Two registration calls already cost 0.010. Only one more fits.
+    result = tick(store=store, now=NOW + dt.timedelta(hours=1), fetch=fetch, deliver=ack, budget=0.016)
+    assert len(calls) == 1 and result["skipped_budget"] == 1
+    assert sorted(load_track(store, tid)["fail_count"] for tid in ids) == [1, 2]

@@ -88,7 +88,9 @@ For one to four flight digits, the AeroAPI adapter recognises
 [Y4/VOI](https://www.iata.org/en/about/members/airline-list/volaris/397/).
 It tries ICAO first and uses IATA for passenger display. Other identifiers
 retain their original lookup behaviour. Webhooks keep the registered flight
-number, including when the caller registered an ICAO number.
+number, including when the caller registered an ICAO number. For a partner-operated
+flight, an exact entry in the provider's `codeshares` or `codeshares_iata` list
+can match either designator. The origin and local date checks still apply.
 
 A 404 or no matching designator, origin and local date permits one alternate
 lookup in the same window. Both attempts consume the normal budgets. A
@@ -166,13 +168,18 @@ curl -sS -X POST -H "Authorization: Bearer $FLIGHTCHECK_TOKEN" \
 The third consecutive lookup miss logs `flight_lookup_missed_three_checks`
 and emits one `check_failed` webhook per streak.
 A successful lookup resets the count. A miss is an empty or unmatched result,
-a 404 or an origin mismatch after any fallback. This is a tracker event.
+a 404 or an origin mismatch after any fallback. A primary miss counts once
+when the budget blocks the alternate. The error remains `budget_exceeded`.
+Skipping the primary call leaves the streak unchanged. Each snapshot reports
+only the calls and spend incurred by that check, even on a shared tick.
 The receiving application decides whether to notify a passenger.
 
 A tick closes an unfinished track 12 hours after the later of scheduled and
 estimated arrival from the last available schedule. Without an arrival time,
 the cutoff is midnight at the start of the second day after the ticket date
-in the origin timezone (UTC if unknown). Expiry emits `tracking_ended` with
+in the origin timezone (UTC if unknown). When the last live status was airborne,
+the later of these two cutoffs applies, even through subsequent lookup failures.
+Expiry emits only `tracking_ended` with
 unknown status and makes no paid call, even if the daily budget is exhausted.
 
 Overlapping ticks take a claim object (`locks/tick.json`, 45s expiry) via a Blob `x-if-match` / `x-if-none-match` conditional PUT (current `@vercel/blob` putOptionHeaderMap.ifMatch, API v13). The loser returns `skipped_claim: 1` and does no paid lookups. Checkpoints never move backwards. Daily spend is reserved before the adapter call, so two workers cannot exceed the cap or drop a charge.

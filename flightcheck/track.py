@@ -14,7 +14,7 @@ from . import check as check_mod
 from .adapters import ScheduleAdapter
 from .airports import tz_for_iata
 from .cadence import CHECKPOINTS
-from .events import LOOKUP_MISSES, deliver_webhook, detect_events, event_payload, require_webhook_url
+from .events import deliver_webhook, detect_events, event_payload, is_lookup_miss, require_webhook_url
 from .exceptions import BudgetExceeded, Conflict, IsolationError, error_dict
 from .model import UTC, DEFAULT_BUDGET_USD, normalize_ident, parse_date, parse_time
 from .money import HTTP_BUDGET_CAP, MAX_DAILY_BUDGET_USD, parse_money, request_budget
@@ -398,11 +398,14 @@ def _arrival_deadline(snapshot: dict) -> dt.datetime | None:
 
 def _tracking_deadline(rec: dict) -> dt.datetime:
     deadline = parse_time(rec.get("arrival_deadline")) or _arrival_deadline(rec.get("last_snapshot") or {})
-    if deadline:
+    last_phase = rec.get("last_live_phase") or (rec.get("last_snapshot") or {}).get("phase")
+    if deadline and last_phase != "airborne":
         return deadline
-    # Allow the entire following local day for overnight and long-haul flights.
+    # A stale ETA must not cut short an airborne flight. Nor should the local
+    # day bound shorten the normal grace period for a very late arrival.
     day = parse_date(rec["date"]) + dt.timedelta(days=2)
-    return check_mod._local_midnight(day, tz_for_iata(rec.get("origin")))
+    cutoff = check_mod._local_midnight(day, tz_for_iata(rec.get("origin")))
+    return max(cutoff, deadline) if deadline else cutoff
 
 
 def _expired_result(rec: dict, now: dt.datetime):
@@ -437,8 +440,14 @@ def _apply_result(
         return []
     prev = rec.get("last_snapshot")
     err = data.get("error") or {}
-    missed = err.get("code") in LOOKUP_MISSES
-    was_miss = ((prev or {}).get("error") or {}).get("code") in LOOKUP_MISSES
+    # A failed lookup creates a scheduled skeleton. Retain the last real phase
+    # across gaps, including the first update of a pre-upgrade record.
+    if (data.get("flight") or {}).get("live"):
+        rec["last_live_phase"] = data.get("phase")
+    elif prev and (prev.get("flight") or {}).get("live"):
+        rec["last_live_phase"] = prev.get("phase")
+    missed = is_lookup_miss(data)
+    was_miss = is_lookup_miss(prev or {})
     count = int(rec.get("fail_count") or 0) if missed == was_miss else 0
     rec["fail_count"] = count + 1 if missed or err.get("retryable") else 0
     preferred = getattr(getattr(result, "flight", None), "lookup_ident", "")

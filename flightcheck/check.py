@@ -575,6 +575,9 @@ def check_flight(req: CheckRequest | dict, *, fetch=None, adapter=None, now=None
     adapter = adapter or make_adapter(req, fetch=fetch, key=key, spend_guard=spend_guard)
     if spend_guard is not None:
         adapter.spend_guard = spend_guard
+    # Tick subscribers share an adapter. Report only this check's calls and cost.
+    call_start = len(getattr(adapter, "calls", []))
+    spent_start = float(getattr(adapter, "spent", 0.0))
     error = None
     warning = None
     flight = None
@@ -673,8 +676,8 @@ def check_flight(req: CheckRequest | dict, *, fetch=None, adapter=None, now=None
         if onward:
             conn = assess(flight, pred, onward, req.onward)
 
-    calls = list(getattr(adapter, "calls", []))
-    spent = float(getattr(adapter, "spent", 0.0))
+    calls = list(getattr(adapter, "calls", []))[call_start:]
+    spent = float(getattr(adapter, "spent", 0.0)) - spent_start
     secrets = secret_values(getattr(adapter, "key", None), key)
     for call in calls:
         if isinstance(call, dict):

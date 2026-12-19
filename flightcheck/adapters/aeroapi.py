@@ -61,6 +61,17 @@ def designators(ident: str) -> tuple[str, ...]:
     return (ident,)
 
 
+def _matches_designator(flight: dict, candidates: tuple[str, ...]) -> bool:
+    if any(flight.get(k) in candidates for k in ("ident_iata", "ident_icao", "ident")):
+        return True
+    # A partner-operated flight can list the ticket only as a marketing alias.
+    for field in ("codeshares", "codeshares_iata"):
+        aliases = flight.get(field)
+        if isinstance(aliases, list) and any(alias in candidates for alias in aliases):
+            return True
+    return False
+
+
 def is_timeout(exc: BaseException) -> bool:
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return True
@@ -275,10 +286,7 @@ class AeroAPIAdapter:
             flights = [f for f in (body.get("flights") or []) if isinstance(f, dict)]
             if len(candidates) == 2:
                 # Never relabel a different flight just because its date and airport match.
-                flights = [
-                    f for f in flights
-                    if any(f.get(k) in candidates for k in ("ident_iata", "ident_icao", "ident"))
-                ]
+                flights = [f for f in flights if _matches_designator(f, candidates)]
             if origin and flights and not any(
                 ((f.get("origin") or {}).get("code_iata") or "").upper() == origin for f in flights
             ):
