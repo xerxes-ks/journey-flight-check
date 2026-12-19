@@ -182,6 +182,7 @@ class Flight:
     inbound_fa_flight_id: str = ""
     status_text: str = ""
     progress_percent: Optional[int] = None
+    lookup_ident: str = ""  # Internal only. Keep the ticket designator in public output.
 
     def to_dict(self) -> dict:
         o, d = self.origin, self.destination

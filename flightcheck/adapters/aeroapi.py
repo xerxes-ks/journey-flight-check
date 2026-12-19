@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import re
 import socket
 import time
 import urllib.error
@@ -43,6 +44,32 @@ SNIPPET_LEN = 240
 # Fail-fast so a caller with a ~10s timeout can treat a hang as retryable.
 UPSTREAM_TIMEOUT_S = 8
 TIMEOUT_HTTP = -1
+
+
+# Verified airline designators (sources in docs/API.md). Never infer an
+# airline prefix for registrations, opaque IDs or unmapped carriers.
+AIRLINES = {"AM": "AMX", "BA": "BAW", "GK": "JJP", "JL": "JAL", "Y4": "VOI"}
+
+
+def designators(ident: str) -> tuple[str, ...]:
+    match = re.fullmatch(r"([A-Z0-9]{2}|[A-Z]{3})([0-9]{1,4})", ident)
+    if match:
+        code, number = match.groups()
+        for iata, icao in AIRLINES.items():
+            if code in (iata, icao):
+                return icao + number, iata + number
+    return (ident,)
+
+
+def _matches_designator(flight: dict, candidates: tuple[str, ...]) -> bool:
+    if any(flight.get(k) in candidates for k in ("ident_iata", "ident_icao", "ident")):
+        return True
+    # A partner-operated flight can list the ticket only as a marketing alias.
+    for field in ("codeshares", "codeshares_iata"):
+        aliases = flight.get(field)
+        if isinstance(aliases, list) and any(alias in candidates for alias in aliases):
+            return True
+    return False
 
 
 def is_timeout(exc: BaseException) -> bool:
@@ -232,8 +259,8 @@ class AeroAPIAdapter:
         noon = dt.datetime.combine(day, dt.time(12, 0), tzinfo=UTC)
         return min(dated, key=lambda f: abs((sched(f) - noon).total_seconds()))
 
-    def lookup(self, ident, date, *, origin=None, now=None, fetch_inbound=True,             min_turn=None,
-               origin_tz: str = "UTC"):
+    def lookup(self, ident, date, *, origin=None, now=None, fetch_inbound=True,
+               min_turn=None, origin_tz: str = "UTC", preferred_ident=None):
         ident = normalize_ident(ident)
         day = parse_date(date)
         origin = (origin or "").upper() or None
@@ -244,24 +271,40 @@ class AeroAPIAdapter:
             "end": self._iso(end),
             "ident_type": "designator",
         }
-        body = self.call(f"/flights/{urllib.parse.quote(ident)}", params)
-        flights = [f for f in (body.get("flights") or []) if isinstance(f, dict)]
-        if origin:
-            origin_u = origin.upper()
-            origin_matched = [
-                f for f in flights
-                if ((f.get("origin") or {}).get("code_iata") or "").upper() == origin_u
-            ]
-            if flights and not origin_matched:
-                raise OriginMismatch(ident, origin_u)
-            flights = origin_matched
-        raw = self.pick_instance(flights, day, origin=None)
-        if not raw:
-            return None
-        flight = self.to_flight(raw)
-        if fetch_inbound:
-            self.attach_inbound(flight, now=now)
-        return flight
+        candidates = designators(ident)
+        order = candidates[::-1] if preferred_ident == candidates[-1] else candidates
+        mismatch = False
+        for candidate in order:
+            try:
+                body = self.call(f"/flights/{urllib.parse.quote(candidate)}", params)
+            except AeroAPIError as exc:
+                if exc.http_status != 404 or candidate == order[-1]:
+                    if exc.http_status == 404 and mismatch:
+                        raise OriginMismatch(ident, origin) from exc
+                    raise
+                continue
+            flights = [f for f in (body.get("flights") or []) if isinstance(f, dict)]
+            if len(candidates) == 2:
+                # Never relabel a different flight just because its date and airport match.
+                flights = [f for f in flights if _matches_designator(f, candidates)]
+            if origin and flights and not any(
+                ((f.get("origin") or {}).get("code_iata") or "").upper() == origin for f in flights
+            ):
+                mismatch = True
+                continue
+            raw = self.pick_instance(flights, day, origin)
+            if not raw:
+                continue
+            flight = self.to_flight(raw)
+            if len(candidates) == 2:
+                flight.lookup_ident = candidate
+                flight.ident = flight.ident_iata = candidates[1]
+            if fetch_inbound:
+                self.attach_inbound(flight, now=now)
+            return flight
+        if mismatch:
+            raise OriginMismatch(ident, origin)
+        return None
 
     def attach_inbound(self, flight: Flight, *, now=None):
         now = now or dt.datetime.now(UTC)

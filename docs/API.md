@@ -78,6 +78,26 @@ Success: `ok`, `status`, `band`, `summary`, `flight`, `prediction`, `next_check_
 
 `budget` / `budget_usd` must be finite and nonnegative (`0` means zero provider calls). `NaN`, `Infinity` and their string forms are `400 bad_request`. Unit pricing is server-owned (`$0.005` estimate); clients cannot set `cost_per_call`. HTTP clamps the per-request cap at `$0.50`. The daily cap `FLIGHTCHECK_DAILY_BUDGET_USD` (default `$0.50`) is reserved **before** each paid lookup on track registration, ad hoc `/api/check`, and tick. Ambiguous outcomes (timeouts, 5xx) keep the reservation.
 
+#### Airline designators
+
+For one to four flight digits, the AeroAPI adapter recognises
+[AM/AMX](https://www.iata.org/en/about/members/airline-list/aeromexico/9/),
+[BA/BAW](https://www.iata.org/en/about/members/airline-list/british-airways/52/),
+[GK/JJP](https://www.narita-airport.jp/en/flight/airline-search/gk/),
+[JL/JAL](https://www.iata.org/en/about/members/airline-list/japan-airlines/93/) and
+[Y4/VOI](https://www.iata.org/en/about/members/airline-list/volaris/397/).
+It tries ICAO first and uses IATA for passenger display. Other identifiers
+retain their original lookup behaviour. Webhooks keep the registered flight
+number, including when the caller registered an ICAO number. For a partner-operated
+flight, an exact entry in the provider's `codeshares` or `codeshares_iata` list
+can match either designator. The origin and local date checks still apply.
+
+A 404 or no matching designator, origin and local date permits one alternate
+lookup in the same window. Both attempts consume the normal budgets. A
+timeout, rate limit, authentication failure or server error ends the search.
+Tracked flights remember the successful primary flight lookup for later
+ticks and can switch back after a miss. No extra registration is required.
+
 ### `POST /api/track`
 
 Start tracking. Lookup key is ident+date+origin+webhook. An exact retry returns `idempotent: true` and the existing `tracking_id`. A retry that changes `ref`, onward flight, policy/cadence or `alert_delay_min` returns **409 `conflict`** instead of silently keeping the old configuration. Untrack and re-register to replace. Auth: token.
@@ -143,9 +163,26 @@ curl -sS -X POST -H "Authorization: Bearer $FLIGHTCHECK_TOKEN" \
 
 ```json
 {"ok": true, "due": 1, "ran": 1, "skipped_budget": 0, "skipped_claim": 0, "events": 0, "spent_usd": 0.005, "budget_usd": 0.5, "checked_at": "…Z"}
+```
+
+The third consecutive lookup miss logs `flight_lookup_missed_three_checks`
+and emits one `check_failed` webhook per streak.
+A successful lookup resets the count. A miss is an empty or unmatched result,
+a 404 or an origin mismatch after any fallback. A primary miss counts once
+when the budget blocks the alternate. The error remains `budget_exceeded`.
+Skipping the primary call leaves the streak unchanged. Each snapshot reports
+only the calls and spend incurred by that check, even on a shared tick.
+The receiving application decides whether to notify a passenger.
+
+A tick closes an unfinished track 12 hours after the later of scheduled and
+estimated arrival from the last available schedule. Without an arrival time,
+the cutoff is midnight at the start of the second day after the ticket date
+in the origin timezone (UTC if unknown). When the last live status was airborne,
+the later of these two cutoffs applies, even through subsequent lookup failures.
+Expiry emits only `tracking_ended` with
+unknown status and makes no paid call, even if the daily budget is exhausted.
 
 Overlapping ticks take a claim object (`locks/tick.json`, 45s expiry) via a Blob `x-if-match` / `x-if-none-match` conditional PUT (current `@vercel/blob` putOptionHeaderMap.ifMatch, API v13). The loser returns `skipped_claim: 1` and does no paid lookups. Checkpoints never move backwards. Daily spend is reserved before the adapter call, so two workers cannot exceed the cap or drop a charge.
-```
 
 ### `GET` / `POST /api/simulate`
 

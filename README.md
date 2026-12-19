@@ -225,7 +225,7 @@ The service owns the recheck loop. Callers `POST /api/track` with ident, ticket 
 | `DELETE /api/track/{id}` or `POST /api/untrack` | `FLIGHTCHECK_TOKEN` | Stop tracking. |
 | `GET /api/tracked` | `FLIGHTCHECK_TOKEN` | List tracks. |
 | `GET /api/tracked/{id}/events` | `FLIGHTCHECK_TOKEN` | Event log. |
-| `GET`/`POST /api/tick` | `CRON_SECRET` or token (Vercel cron every 5 min) | Run due checkpoints. One AeroAPI lookup per ident/date/origin group. Stops when the daily budget is exhausted. Fixture `now` is honoured only in fixture mode. |
+| `GET`/`POST /api/tick` | `CRON_SECRET` or token (Vercel cron every 5 min) | Run due checkpoints. Subscribers share a [designator search](docs/API.md#airline-designators) per flight, date and origin. The daily cap stops paid lookups. Expired tracks still close. Fixture `now` is honoured only in fixture mode. |
 | `POST /api/simulate` | `FLIGHTCHECK_TOKEN` | Zero-cost essential-cadence replay against synthetic fixtures. |
 | `POST /api/webhook-sink` | HMAC `X-Flightcheck-Signature` | Capture outbound events for `/test`. |
 | `GET /test` | browser | Operator console (token in localStorage). |

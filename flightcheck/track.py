@@ -5,13 +5,16 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import uuid
 from typing import Optional
 
 from . import check as check_mod
+from .adapters import ScheduleAdapter
+from .airports import tz_for_iata
 from .cadence import CHECKPOINTS
-from .events import deliver_webhook, detect_events, event_payload, require_webhook_url
+from .events import deliver_webhook, detect_events, event_payload, is_lookup_miss, require_webhook_url
 from .exceptions import BudgetExceeded, Conflict, IsolationError, error_dict
 from .model import UTC, DEFAULT_BUDGET_USD, normalize_ident, parse_date, parse_time
 from .money import HTTP_BUDGET_CAP, MAX_DAILY_BUDGET_USD, parse_money, request_budget
@@ -386,6 +389,38 @@ def _checkpoint_ok(old: str | None, new: str | None) -> str | None:
     return old
 
 
+def _arrival_deadline(snapshot: dict) -> dt.datetime | None:
+    flight = snapshot.get("flight") or {}
+    times = [parse_time((flight.get(k) or {}).get("local")) for k in ("scheduled_in", "estimated_in")]
+    arrival = max(filter(None, times), default=None)
+    return arrival + dt.timedelta(hours=12) if arrival else None
+
+
+def _tracking_deadline(rec: dict) -> dt.datetime:
+    deadline = parse_time(rec.get("arrival_deadline")) or _arrival_deadline(rec.get("last_snapshot") or {})
+    last_phase = rec.get("last_live_phase") or (rec.get("last_snapshot") or {}).get("phase")
+    if deadline and last_phase != "airborne":
+        return deadline
+    # A stale ETA must not cut short an airborne flight. Nor should the local
+    # day bound shorten the normal grace period for a very late arrival.
+    day = parse_date(rec["date"]) + dt.timedelta(days=2)
+    cutoff = check_mod._local_midnight(day, tz_for_iata(rec.get("origin")))
+    return max(cutoff, deadline) if deadline else cutoff
+
+
+def _expired_result(rec: dict, now: dt.datetime):
+    # No provider call or stale flight data attributed to the expiry timestamp.
+    result = check_mod.check_flight(
+        {"flight": rec["flight"], "date": rec["date"], "origin": rec.get("origin")},
+        adapter=ScheduleAdapter(), now=now,
+    )
+    result.summary = "Tracking window expired without a confirmed final status."
+    result.prediction.final = True
+    result.checkpoint = "done"
+    result.next_check_local = result.next_check_in_minutes = None
+    return result
+
+
 def _apply_result(
     store: Storage,
     rec: dict,
@@ -405,10 +440,22 @@ def _apply_result(
         return []
     prev = rec.get("last_snapshot")
     err = data.get("error") or {}
-    if err.get("retryable"):
-        rec["fail_count"] = int(rec.get("fail_count") or 0) + 1
-    else:
-        rec["fail_count"] = 0
+    # A failed lookup creates a scheduled skeleton. Retain the last real phase
+    # across gaps, including the first update of a pre-upgrade record.
+    if (data.get("flight") or {}).get("live"):
+        rec["last_live_phase"] = data.get("phase")
+    elif prev and (prev.get("flight") or {}).get("live"):
+        rec["last_live_phase"] = prev.get("phase")
+    missed = is_lookup_miss(data)
+    was_miss = is_lookup_miss(prev or {})
+    count = int(rec.get("fail_count") or 0) if missed == was_miss else 0
+    rec["fail_count"] = count + 1 if missed or err.get("retryable") else 0
+    preferred = getattr(getattr(result, "flight", None), "lookup_ident", "")
+    if preferred:
+        rec["lookup_ident"] = preferred
+    deadline = _arrival_deadline(data) or _arrival_deadline(prev or {})
+    if deadline:
+        rec["arrival_deadline"] = deadline.isoformat()
     names = detect_events(prev, data, first=first, fail_count=int(rec.get("fail_count") or 0))
     rec["last_snapshot"] = data
     rec["checkpoint"] = _checkpoint_ok(rec.get("checkpoint"), data.get("checkpoint"))
@@ -423,6 +470,8 @@ def _apply_result(
     rec["previous_gate"] = gate
     if not save_track(store, rec):
         return []
+    if missed and "check_failed" in names:
+        logging.getLogger(__name__).warning("flight_lookup_missed_three_checks")
     if charge:
         add_spend(store, now, float(data.get("cost_usd_est") or 0))
     secret = webhook_secret if webhook_secret is not None else os.environ.get("FLIGHTCHECK_WEBHOOK_SECRET") or ""
@@ -554,9 +603,13 @@ def release_tick_claim(store: Storage, holder: str) -> None:
 
 
 class _LookupCache:
-    """One AeroAPI lookup per ident/date/origin, shared across subscribers."""
+    """Share a designator search, including any fallback, across subscribers."""
 
-    def __init__(self, inner):
+    def __init__(self, inner, due):
+        self._preferred = {
+            (r["flight"], r["date"], r.get("origin") or ""): r["lookup_ident"]
+            for r in due if r.get("lookup_ident")
+        }
         self.inner = inner
         self.calls = getattr(inner, "calls", [])
         self.key = getattr(inner, "key", None)
@@ -571,6 +624,8 @@ class _LookupCache:
     def lookup(self, ident, date, **kw):
         key = (normalize_ident(ident), str(date)[:10], (kw.get("origin") or ""), bool(kw.get("fetch_inbound")))
         if key not in self._cache:
+            if key[:3] in self._preferred:
+                kw["preferred_ident"] = self._preferred[key[:3]]
             self._cache[key] = self.inner.lookup(ident, date, **kw)
         return self._cache[key]
 
@@ -623,6 +678,12 @@ def tick(
                 continue
             if rec.get("namespace") == FIXTURE_NAMESPACE and ns == LIVE_NAMESPACE:
                 continue
+            if now >= _tracking_deadline(rec):
+                recovered += len(_apply_result(
+                    store, rec, _expired_result(rec, now), now=now,
+                    deliver=deliver, webhook_secret=webhook_secret,
+                ))
+                continue
             nxt = rec.get("next_check_at")
             if not nxt:
                 due.append(rec)
@@ -644,7 +705,7 @@ def tick(
                 "flight": lead["flight"], "date": lead["date"], "origin": lead.get("origin"),
             })
             inner = check_mod.make_adapter(req, fetch=fetch, spend_guard=guard)
-            adapter = _LookupCache(inner)
+            adapter = _LookupCache(inner, due)
         for members in groups.values():
             already = spent_today(store, now)
             if already >= cap - 1e-9:
