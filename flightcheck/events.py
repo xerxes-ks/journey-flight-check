@@ -74,6 +74,9 @@ def _est_out_dt(snap: dict):
     return parse_time(est.get("local") if isinstance(est, dict) else None)
 
 
+LOOKUP_MISSES = frozenset({"flight_not_found", "not_found", "origin_mismatch"})
+
+
 def detect_events(prev: Optional[dict], result: dict, *, first: bool = False, fail_count: int = 0) -> list[str]:
     """Return event names for a new check versus the previous snapshot."""
     events: list[str] = []
@@ -81,6 +84,10 @@ def detect_events(prev: Optional[dict], result: dict, *, first: bool = False, fa
         events.append("tracking_started")
     prev = prev or {}
     err = result.get("error") or {}
+    if err.get("code") in LOOKUP_MISSES:
+        if fail_count == 3:
+            events.append("check_failed")
+        return events
     retryable = bool(err.get("retryable"))
     if retryable:
         if fail_count >= 3:
